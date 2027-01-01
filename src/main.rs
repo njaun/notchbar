@@ -1,17 +1,19 @@
 #![windows_subsystem = "windows"]
 //! NotchBar — a macOS Dynamic-Island style top notch for Windows.
-//! Runs in the background (tray icon), shows clock / now playing / live lyrics,
-//! Clipboard history, 5 Windrobe-inspired themes, customizable animated glowing edge,
-//! tucks into a click-through thin line over maximized apps, glides smoothly with
-//! macOS-style spring physics, supports volume scroll, seek, multi-monitor,
-//! and hides (or goes click-through) in fullscreen games/videos.
+//! Proudly built in Rust (Win32 + tiny-skia, no Electron/WebView).
+//! Includes media controls & live lyrics, Deezer/iTunes cover art, Clipboard history,
+//! drag-and-drop File Shelf, Marquee scrolling, Global hotkeys, config.toml customization,
+//! battery & lock screen quick actions, 5 glass/metal themes, animated glowing edge,
+//! multi-monitor support, and fullscreen hide/click-through.
 
 mod artwork;
 mod audio;
 mod clipboard;
+mod config;
 mod lyrics;
 mod media;
 mod render;
+mod shelf;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -30,33 +32,45 @@ use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
+    VK_LBUTTON,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 use winreg::RegKey;
 
+use config::Config;
 use media::{MediaCmd, MediaInfo};
 use render::{Btn, Fonts, Glow, Hit, Scene, Tab, Theme, GLOW_PAD};
+use shelf::ShelfItem;
 
-// Sizes in logical (96-DPI) pixels.
-const TUCKED: (f32, f32) = (96.0, 3.0);
+// Default compact sizes in logical (96-DPI) pixels.
+const TUCKED_W: f32 = 96.0;
 const COMPACT_IDLE: (f32, f32) = (132.0, 30.0);
 const COMPACT_MEDIA: (f32, f32) = (284.0, 32.0);
 const COMPACT_LYRIC: (f32, f32) = (340.0, 32.0);
-const EXPANDED: (f32, f32) = (440.0, 176.0);
 const EAR: f32 = 8.0;
 
 const TIMER_ID: usize = 1;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
 
+const HOTKEY_TOGGLE: i32 = 1; // Alt + N
+const HOTKEY_CLIPS: i32 = 2; // Alt + Shift + V
+
 const ID_AUTOSTART: usize = 100;
 const ID_HIDEFS: usize = 101;
 const ID_TUCK: usize = 102;
 const ID_LYRICS: usize = 103;
-const ID_QUIT: usize = 104;
+const ID_OPEN_CFG: usize = 104;
+const ID_RELOAD_CFG: usize = 105;
+const ID_QUIT: usize = 106;
 const ID_MON_BASE: usize = 200;
 const ID_THEME_BASE: usize = 300;
 const ID_GLOW_BASE: usize = 400;
@@ -164,7 +178,7 @@ impl Drop for Surface {
     }
 }
 
-// ---------------------------------------------------------------- monitors
+// ---------------------------------------------------------------- monitors & power
 
 #[derive(Clone)]
 struct MonInfo {
@@ -208,10 +222,26 @@ fn list_monitors() -> Vec<MonInfo> {
     list
 }
 
+fn read_battery() -> Option<(u8, bool)> {
+    unsafe {
+        let mut st = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut st).is_err() {
+            return None;
+        }
+        // 128 = no system battery (desktop), 255 = unknown
+        if st.BatteryFlag == 128 || st.BatteryLifePercent == 255 {
+            return None;
+        }
+        let charging = st.ACLineStatus == 1 || (st.BatteryFlag & 8) != 0;
+        Some((st.BatteryLifePercent.min(100), charging))
+    }
+}
+
 // ---------------------------------------------------------------- app state
 
 struct App {
     hwnd: HWND,
+    cfg: Config,
     scale: f32,
     win_x: i32,
     win_y: i32,
@@ -232,11 +262,14 @@ struct App {
     vel_h: f32,
     hi_res: bool,
     expanded: bool,
+    pinned_open: bool,
     click_through: bool,
     hover_since: Option<Instant>,
     leave_since: Option<Instant>,
     hover_btn: Option<Btn>,
     hits: Vec<Hit>,
+    needs_marquee: bool,
+    marquee_start: Instant,
 
     hidden: bool,
     fs_now: bool,
@@ -256,8 +289,14 @@ struct App {
     vol_hud_until: Option<Instant>,
     next_vol_check: Instant,
 
+    battery: Option<(u8, bool)>,
+    next_bat_check: Instant,
+
     clips: Vec<String>,
     copied_idx: Option<(usize, Instant)>,
+
+    shelf: Vec<ShelfItem>,
+    shelf_copied: Option<(usize, Instant)>,
 
     media_shared: Arc<Mutex<MediaInfo>>,
     media_tx: Sender<MediaCmd>,
@@ -280,10 +319,12 @@ impl App {
         lyrics_on: Arc<AtomicBool>,
     ) -> Self {
         let now = Instant::now();
+        let cfg = Config::load();
         let show_lyrics = load_bool("ShowLyrics", true);
         lyrics_on.store(show_lyrics, Ordering::Relaxed);
         Self {
             hwnd,
+            cfg,
             scale: 1.0,
             win_x: 0,
             win_y: 0,
@@ -302,11 +343,14 @@ impl App {
             vel_h: 0.0,
             hi_res: false,
             expanded: false,
+            pinned_open: false,
             click_through: false,
             hover_since: None,
             leave_since: None,
             hover_btn: None,
             hits: Vec::new(),
+            needs_marquee: false,
+            marquee_start: now,
             hidden: false,
             fs_now: false,
             hide_fullscreen: load_bool("HideFullscreen", true),
@@ -322,8 +366,12 @@ impl App {
             volume: audio::get(),
             vol_hud_until: None,
             next_vol_check: now + Duration::from_secs(2),
+            battery: read_battery(),
+            next_bat_check: now + Duration::from_secs(15),
             clips: Vec::new(),
             copied_idx: None,
+            shelf: Vec::new(),
+            shelf_copied: None,
             media_shared,
             media_tx,
             media: MediaInfo::default(),
@@ -335,6 +383,13 @@ impl App {
             last_tick: now,
             start: now,
         }
+    }
+
+    fn reload_config(&mut self) {
+        self.cfg = Config::load();
+        self.relayout();
+        self.peek_until = Some(Instant::now() + Duration::from_millis(2000));
+        self.dirty = true;
     }
 
     fn selected_monitor_index(&self, monitors: &[MonInfo]) -> usize {
@@ -367,8 +422,8 @@ impl App {
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             self.scale = dx.max(96) as f32 / 96.0;
 
-            let max_w = EXPANDED.0.max(COMPACT_LYRIC.0);
-            let max_h = EXPANDED.1;
+            let max_w = self.cfg.expanded_width.max(COMPACT_LYRIC.0);
+            let max_h = self.cfg.expanded_height;
             let w = ((max_w + (EAR + GLOW_PAD) * 2.0) * self.scale).ceil() as i32;
             let h = ((max_h + GLOW_PAD + 4.0) * self.scale).ceil() as i32;
             self.monitor = rc;
@@ -489,6 +544,62 @@ impl App {
         }
     }
 
+    fn on_drop_files(&mut self, hdrop: HDROP) {
+        unsafe {
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if got > 0 {
+                    let path = String::from_utf16_lossy(&buf[..got as usize]);
+                    self.shelf.retain(|it| it.path != path);
+                    self.shelf.insert(0, ShelfItem::from_path(path));
+                }
+            }
+            DragFinish(hdrop);
+        }
+        self.shelf.truncate(6);
+        self.tab = Tab::Shelf;
+        self.expanded = true;
+        self.pinned_open = true;
+        self.set_click_through(false);
+        self.dirty = true;
+    }
+
+    fn on_hotkey(&mut self, id: i32) {
+        if self.hidden {
+            return;
+        }
+        match id {
+            HOTKEY_TOGGLE => {
+                if self.expanded {
+                    self.expanded = false;
+                    self.pinned_open = false;
+                } else {
+                    self.expanded = true;
+                    self.pinned_open = true;
+                    if !self.has_media() {
+                        self.volume = audio::get();
+                    }
+                    self.set_click_through(false);
+                }
+                self.dirty = true;
+            }
+            HOTKEY_CLIPS => {
+                self.tab = Tab::Clips;
+                self.expanded = true;
+                self.pinned_open = true;
+                self.set_click_through(false);
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.025);
@@ -496,7 +607,7 @@ impl App {
 
         let in_motion = self.vel_w.abs() > 0.1 || self.vel_h.abs() > 0.1;
 
-        // ---- fullscreen & app-near-top detection (skip mid-animation so EnumWindows never stalls a frame)
+        // ---- fullscreen & app-near-top detection (skip mid-animation)
         if !in_motion && now >= self.next_env_check {
             self.next_env_check = now + Duration::from_millis(400);
             let fs_active = unsafe { fullscreen_active(self.hwnd, &self.monitor) };
@@ -516,6 +627,7 @@ impl App {
                 }
                 if !want_hide {
                     self.expanded = false;
+                    self.pinned_open = false;
                     self.dirty = true;
                 }
             }
@@ -556,6 +668,9 @@ impl App {
                 let prev_key = self.media.key.clone();
                 self.media_ver = m.version;
                 self.media = m.clone();
+                if self.media.key != prev_key {
+                    self.marquee_start = now;
+                }
                 if prev_ver != u64::MAX
                     && self.media.key != prev_key
                     && !self.media.title.is_empty()
@@ -567,7 +682,7 @@ impl App {
             }
         }
 
-        // clear expired peek / volume HUD / copied badge
+        // clear expired peek / volume HUD / copied badges
         if let Some(until) = self.peek_until {
             if now >= until {
                 self.peek_until = None;
@@ -589,6 +704,12 @@ impl App {
                 self.dirty = true;
             }
         }
+        if let Some((_, until)) = self.shelf_copied {
+            if now >= until {
+                self.shelf_copied = None;
+                self.dirty = true;
+            }
+        }
         let peeking = self.peek_until.is_some() || vol_hud > 0.0;
 
         // ---- clock
@@ -600,10 +721,21 @@ impl App {
             self.dirty = true;
         }
 
+        // ---- battery poll (every 15s)
+        if now >= self.next_bat_check {
+            self.next_bat_check = now + Duration::from_secs(15);
+            let b = read_battery();
+            if b != self.battery {
+                self.battery = b;
+                self.dirty = true;
+            }
+        }
+
         // ---- lyrics & progress second updates
         let cur_lyric = self.active_lyric().map(|s| s.to_string());
         if cur_lyric != self.last_lyric {
             self.last_lyric = cur_lyric;
+            self.marquee_start = now;
             if self.show_lyrics && self.has_media() {
                 self.dirty = true;
             }
@@ -627,23 +759,38 @@ impl App {
             }
         }
 
-        // ---- hover (skip expansion during fullscreen "Keep playing" click-through mode)
+        // ---- hover & drag-over auto-open to File Shelf
         let fs_keep_playing = self.fs_now && !self.hide_fullscreen;
         let mut pt = POINT::default();
-        unsafe {
+        let dragging = unsafe {
             let _ = GetCursorPos(&mut pt);
-        }
+            (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+        };
         let s = self.scale;
         let cx = self.win_x as f32 + (self.pm.width() as f32 / 2.0).round();
         let (px, py) = (pt.x as f32, pt.y as f32);
         let top = self.win_y as f32;
+        let tucked_h = self.cfg.tucked_height;
         let is_tucked =
             !fs_keep_playing && self.tuck_over_apps && self.app_near_top && !self.expanded && !peeking;
 
+        // If user drags a file toward the top-center edge, pop open straight to Shelf
+        if dragging && !fs_keep_playing {
+            let half = (self.cfg.expanded_width * 0.45) * s;
+            if px >= cx - half && px <= cx + half && py >= top && py <= top + (22.0 * s).ceil() {
+                if !self.expanded || self.tab != Tab::Shelf {
+                    self.tab = Tab::Shelf;
+                    self.expanded = true;
+                    self.set_click_through(false);
+                    self.dirty = true;
+                }
+            }
+        }
+
         let over = if fs_keep_playing {
             false
-        } else if is_tucked && self.cur_h <= TUCKED.1 + 1.5 {
-            let half = (TUCKED.0 / 2.0 + 24.0) * s;
+        } else if is_tucked && self.cur_h <= tucked_h + 1.5 {
+            let half = (TUCKED_W / 2.0 + 24.0) * s;
             let hot_h = (10.0 * s).ceil();
             px >= cx - half && px <= cx + half && py >= top && py <= top + hot_h
         } else {
@@ -656,9 +803,11 @@ impl App {
 
         if over {
             self.leave_since = None;
+            // Once the mouse actually enters a hotkey-opened notch, normal leave-to-close resumes.
+            self.pinned_open = false;
             if !self.expanded {
                 let since = *self.hover_since.get_or_insert(now);
-                if now.duration_since(since) >= Duration::from_millis(40) {
+                if now.duration_since(since) >= Duration::from_millis(self.cfg.hover_delay_ms) {
                     self.expanded = true;
                     if !self.has_media() {
                         self.volume = audio::get();
@@ -668,9 +817,9 @@ impl App {
             }
         } else {
             self.hover_since = None;
-            if self.expanded {
+            if self.expanded && !self.pinned_open {
                 let since = *self.leave_since.get_or_insert(now);
-                if now.duration_since(since) >= Duration::from_millis(120) {
+                if now.duration_since(since) >= Duration::from_millis(self.cfg.leave_delay_ms) {
                     self.expanded = false;
                     self.leave_since = None;
                     self.dirty = true;
@@ -684,7 +833,7 @@ impl App {
                 && !peeking
                 && self.tuck_over_apps
                 && self.app_near_top
-                && self.cur_h <= TUCKED.1 + 1.5);
+                && self.cur_h <= tucked_h + 1.5);
         self.set_click_through(want_ct);
 
         let (lx, ly) = (px - self.win_x as f32, py - self.win_y as f32);
@@ -698,18 +847,18 @@ impl App {
             self.dirty = true;
         }
 
-        // ---- macOS Dynamic-Island fluid spring (2 substeps for jitter-free motion)
+        // ---- macOS Dynamic-Island fluid spring (2 substeps, tunable via config.toml)
         let target = if self.expanded {
-            EXPANDED
+            (self.cfg.expanded_width, self.cfg.expanded_height)
         } else if !fs_keep_playing && self.tuck_over_apps && self.app_near_top && !peeking {
-            TUCKED
+            (TUCKED_W, tucked_h)
         } else {
             self.compact_target()
         };
         let (stiffness, damping) = if self.expanded {
-            (220.0f32, 22.0f32)
+            (self.cfg.spring_stiffness, self.cfg.spring_damping)
         } else {
-            (260.0f32, 28.0f32)
+            (self.cfg.spring_stiffness * 1.18, self.cfg.spring_damping * 1.27)
         };
         let settled = (target.0 - self.cur_w).abs() < 0.2
             && (target.1 - self.cur_h).abs() < 0.2
@@ -722,7 +871,7 @@ impl App {
                 let aw = (target.0 - self.cur_w) * stiffness - self.vel_w * damping;
                 let ah = (target.1 - self.cur_h) * stiffness - self.vel_h * damping;
                 self.vel_w += aw * sub_dt;
-                self.cur_w = (self.cur_w + self.vel_w * sub_dt).max(TUCKED.0 * 0.8);
+                self.cur_w = (self.cur_w + self.vel_w * sub_dt).max(TUCKED_W * 0.8);
                 self.vel_h += ah * sub_dt;
                 self.cur_h = (self.cur_h + self.vel_h * sub_dt).max(0.0);
             }
@@ -744,10 +893,11 @@ impl App {
             && self.app_near_top
             && !self.expanded
             && !peeking
-            && self.cur_h <= TUCKED.1 + 1.5;
+            && self.cur_h <= tucked_h + 1.5;
         let bars_animating = !fully_tucked && self.media.playing && self.has_media();
         let glow_animating = self.glow != Glow::Off && !fully_tucked;
-        if bars_animating || glow_animating {
+        let marquee_animating = !fully_tucked && self.needs_marquee;
+        if bars_animating || glow_animating || marquee_animating {
             self.dirty = true;
         }
         if self.dirty {
@@ -759,7 +909,7 @@ impl App {
         self.set_hi_res(fast);
         let ms = if fast {
             8
-        } else if glow_animating {
+        } else if glow_animating || marquee_animating {
             33
         } else if bars_animating {
             50
@@ -772,8 +922,10 @@ impl App {
     fn render(&mut self, now: Instant) {
         self.dirty = false;
         let compact = self.compact_target();
-        let t = ((self.cur_h - compact.1) / (EXPANDED.1 - compact.1)).clamp(0.0, 1.0);
-        let tuck = ((compact.1 - self.cur_h) / (compact.1 - TUCKED.1)).clamp(0.0, 1.0);
+        let tucked_h = self.cfg.tucked_height;
+        let exp_h = self.cfg.expanded_height;
+        let t = ((self.cur_h - compact.1) / (exp_h - compact.1).max(1.0)).clamp(0.0, 1.0);
+        let tuck = ((compact.1 - self.cur_h) / (compact.1 - tucked_h).max(1.0)).clamp(0.0, 1.0);
         let elapsed = self.start.elapsed().as_secs_f32();
         let scene = Scene {
             s: self.scale,
@@ -784,7 +936,9 @@ impl App {
             ear: EAR,
             theme: self.theme,
             glow: self.glow,
+            custom_glow: self.cfg.custom_glow,
             glow_phase: elapsed * 1.1,
+            marquee_s: self.marquee_start.elapsed().as_secs_f32(),
             tab: self.tab,
             time: &self.time,
             date: &self.date,
@@ -797,12 +951,16 @@ impl App {
             hover: self.hover_btn,
             volume: self.volume,
             vol_hud: self.vol_hud_alpha(now),
+            battery: self.battery,
             clips: &self.clips,
             copied_idx: self.copied_idx.map(|(i, _)| i),
+            shelf: &self.shelf,
+            shelf_copied: self.shelf_copied.map(|(i, _)| i),
         };
-        let (hits, active_h) =
+        let (hits, active_h, needs_marquee) =
             render::draw(&mut self.pm, &mut self.mask, &mut self.fonts, &scene);
         self.hits = hits;
+        self.needs_marquee = needs_marquee;
         if let Some(surf) = &self.surface {
             unsafe { surf.present(self.hwnd, &self.pm, self.win_x, self.win_y, active_h) };
         }
@@ -821,6 +979,7 @@ impl App {
             match b {
                 Btn::TabMedia => self.tab = Tab::Media,
                 Btn::TabClips => self.tab = Tab::Clips,
+                Btn::TabShelf => self.tab = Tab::Shelf,
                 Btn::Prev => {
                     let _ = self.media_tx.send(MediaCmd::Prev);
                 }
@@ -854,6 +1013,9 @@ impl App {
                         }
                     }
                 }
+                Btn::Lock => unsafe {
+                    let _ = LockWorkStation();
+                },
                 Btn::Clip(idx) => {
                     if let Some(text) = self.clips.get(idx).cloned() {
                         if clipboard::write_text(&text) {
@@ -868,6 +1030,24 @@ impl App {
                         if let Some((c, _)) = self.copied_idx {
                             if c >= idx {
                                 self.copied_idx = None;
+                            }
+                        }
+                    }
+                }
+                Btn::Shelf(idx) => {
+                    if let Some(item) = self.shelf.get(idx).cloned() {
+                        if shelf::copy_file_to_clipboard(&item.path) {
+                            self.shelf_copied =
+                                Some((idx, Instant::now() + Duration::from_millis(1400)));
+                        }
+                    }
+                }
+                Btn::ShelfDel(idx) => {
+                    if idx < self.shelf.len() {
+                        self.shelf.remove(idx);
+                        if let Some((c, _)) = self.shelf_copied {
+                            if c >= idx {
+                                self.shelf_copied = None;
                             }
                         }
                     }
@@ -1183,6 +1363,8 @@ unsafe fn show_menu(hwnd: HWND) {
     }
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_CFG, w!("Open Config (config.toml)"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_RELOAD_CFG, w!("Reload Config"));
     let _ = AppendMenuW(menu, check(autostart), ID_AUTOSTART, w!("Start with Windows"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit NotchBar"));
@@ -1205,6 +1387,10 @@ unsafe fn show_menu(hwnd: HWND) {
     let id = cmd.0 as usize;
     match id {
         ID_AUTOSTART => set_autostart(!autostart),
+        ID_OPEN_CFG => config::open_in_editor(),
+        ID_RELOAD_CFG => {
+            with_app(|a| a.reload_config());
+        }
         ID_TUCK => {
             save_bool("TuckOverApps", !tuck);
             with_app(|a| {
@@ -1282,6 +1468,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with_app(|a| a.on_clipboard());
                 LRESULT(0)
             }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wp.0 as *mut c_void);
+                with_app(|a| a.on_drop_files(hdrop));
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                with_app(|a| a.on_hotkey(wp.0 as i32));
+                LRESULT(0)
+            }
             WM_NCHITTEST => {
                 let (sx, sy) = lparam_xy(lp);
                 let hit = with_app(|a| a.hit_test_window(sx as i32, sy as i32)).unwrap_or(false);
@@ -1318,6 +1513,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_CLIPS);
                 let _ = RemoveClipboardFormatListener(hwnd);
                 with_app(|a| a.set_hi_res(false));
                 tray(hwnd, NIM_DELETE);
@@ -1325,7 +1522,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-                // Explorer restarted — re-add the tray icon
                 tray(hwnd, NIM_ADD);
                 LRESULT(0)
             }
@@ -1375,6 +1571,14 @@ fn main() {
         .expect("create window");
 
         let _ = AddClipboardFormatListener(hwnd);
+        DragAcceptFiles(hwnd, true);
+        let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_ALT | MOD_NOREPEAT, b'N' as u32);
+        let _ = RegisterHotKey(
+            hwnd,
+            HOTKEY_CLIPS,
+            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            b'V' as u32,
+        );
 
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
