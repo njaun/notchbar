@@ -15,14 +15,21 @@ A lightweight, macOS Dynamic Island–style top notch for Windows — **proudly 
 
 ---
 
-## Download
+## Download & Quick Start
 
-Grab the ready-to-run Windows executable from the latest release — no installer or Rust toolchain needed:
+**You only need one file: `notchbar.exe` (~1.8 MB).** Everything is built right into it — no installer, no extra folders, no Rust, and no source code required.
 
-- **[Download `notchbar.exe` (Latest Release)](https://github.com/njaun/notchbar/releases/latest/download/notchbar.exe)**
-- [Browse all releases](https://github.com/njaun/notchbar/releases)
+1. **Download [`notchbar.exe`](https://github.com/njaun/notchbar/releases/latest/download/notchbar.exe)** *(or pick a version on the [Releases page](https://github.com/njaun/notchbar/releases))*.
+2. **Put it in a folder you want to keep it in** (e.g. `Documents\NotchBar`) and **double-click `notchbar.exe`** to run it.
+   > *If Windows SmartScreen pops up (normal for unsigned open-source apps), click **More info → Run anyway** — or build it yourself below.*
+3. *(Optional)* Right-click the notch or its **system tray icon** (under `^` near your clock) and tick **Start with Windows** so it launches quietly every time you sign in.
 
-Double-click `notchbar.exe` to start it. Right-click the notch or system tray icon and enable **Start with Windows** to launch it automatically at sign-in.
+**What about the other files in this repo?**
+- `src/`, `Cargo.toml`, `Cargo.lock`, `build.bat`, and `docs/` are **only for developers** who want to view or compile the code from source. Regular users do **not** need to download them.
+
+**For full functionality:**
+- **Spotify / Media:** Works out of the box with Windows media apps (browsers, YouTube, VLC, Apple Music, etc.) and Spotify desktop. For native seek-bar timestamps in Spotify, turn on *Show desktop overlay when using media keys* in Spotify's **Settings → Display**.
+- **Internet:** Optional — only used to fetch live lyrics (`lrclib.net`) and missing album cover art (`Deezer` / `iTunes`). Everything else works 100% offline.
 
 ---
 
