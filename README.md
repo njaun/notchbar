@@ -15,6 +15,17 @@ A lightweight, macOS Dynamic Island–style top notch for Windows — **proudly 
 
 ---
 
+## Download
+
+Grab the ready-to-run Windows executable from the latest release — no installer or Rust toolchain needed:
+
+- **[Download `notchbar.exe` (Latest Release)](https://github.com/njaun/notchbar/releases/latest/download/notchbar.exe)**
+- [Browse all releases](https://github.com/njaun/notchbar/releases)
+
+Double-click `notchbar.exe` to start it. Right-click the notch or system tray icon and enable **Start with Windows** to launch it automatically at sign-in.
+
+---
+
 ## Screenshots
 
 <p align="center">
