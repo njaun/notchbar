@@ -1,0 +1,124 @@
+# NotchBar
+
+A lightweight, macOS Dynamic Island–style top notch for Windows — **proudly built in Rust** with native Win32 APIs and `tiny-skia` so it **barely uses system resources** (no Electron, no WebView, no bloat).
+
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?style=flat-square&logo=windows)
+![Built with Rust](https://img.shields.io/badge/proudly%20built%20in-Rust-orange?style=flat-square&logo=rust)
+![Renderer](https://img.shields.io/badge/renderer-Win32%20%2B%20tiny--skia-1f2937?style=flat-square)
+![Binary Size](https://img.shields.io/badge/binary-~1.8%20MB-22c55e?style=flat-square)
+
+<p align="center">
+  <img src="docs/preview-media.png" alt="NotchBar expanded Media tab with Aurora glow" width="760">
+</p>
+
+> **Why Rust?** NotchBar is proudly built in pure Rust as a single **~1.8 MB** executable that barely touches your PC — near-zero idle CPU, minimal memory footprint, adaptive timer intervals (redraws only when animating), partial-row `UpdateLayeredWindow` blitting, and lazy font loading. Run it silently in the background all day without feeling it in games or heavy apps.
+
+---
+
+## Screenshots
+
+<p align="center">
+  <strong>Compact pill with live synced lyrics &amp; Album Accent glow</strong><br>
+  <img src="docs/preview-compact.png" alt="NotchBar compact pill with live lyrics" width="680">
+</p>
+
+<p align="center">
+  <strong>Clipboard tab (Frosted Glass + Cyan glow) with copy feedback &amp; delete buttons</strong><br>
+  <img src="docs/preview-clipboard.png" alt="NotchBar Clipboard history tab" width="760">
+</p>
+
+<p align="center">
+  <strong>Glass &amp; metal themes paired with Glow Edge presets</strong><br>
+  <img src="docs/preview-themes.png" alt="NotchBar themes and glow edge showcase" width="760">
+</p>
+
+---
+
+## Features
+
+- **Fluid macOS-style animations** — 2-substep spring physics (`120 FPS` while animating via high-resolution timers) with `smoothstep` content crossfades.
+- **Animated glowing edge** — Smoothly rotating gradient aura around the notch silhouette with **8 Glow Edge presets** (`Aurora`, `Album Accent`, `Cyan Blue`, `Sunset Pink`, `Emerald`, `Gold`, `Ice White`, and `Off`). The outer glow halo never intercepts clicks.
+- **5 Glass & Metal themes** — Diagonal gradient surfaces with subtle top specular sheen: `Obsidian`, `Frosted Glass`, `Neon Rain`, `Pink Sunset`, and `Deep Space`. Changing a theme or glow preset pops open a live preview if tucked.
+- **Subtle click-through tuck over apps** — When a window (like a browser tab bar) overlaps the top-center edge, NotchBar tucks into a delicate `96 × 3 px` click-through hint (`28%` opacity, zero inner bar) so your tabs remain fully visible and clickable. Hover the top-center edge to expand it back down.
+- **Smart media & Spotify support**
+  - Scores all active Windows media sessions (`GlobalSystemMediaTransportControls`) so actively playing apps always win over paused browser tabs.
+  - Falls back to Spotify's desktop window title when SMTC is disabled, sending `WM_APPCOMMAND` directly to Spotify's window handle so play/pause never hijacks another app.
+  - Keeps Spotify sticky when paused and tracks elapsed playback time for lyrics.
+- **High-resolution cover art** — Uses Lanczos3 pre-filtered mipmaps (`192×192` expanded, `48×48` compact) and automatically fetches missing artwork from the **Deezer Search API** (with **iTunes Search API** fallback).
+- **Live synced lyrics** — Pulls timed `.lrc` lyrics from [lrclib.net](https://lrclib.net) on a background thread (cached per track), with an evenly paced plain-lyrics fallback when synced timestamps aren't available.
+- **2-Tab expanded hub (`Media` & `Clipboard`) with vector icons**
+  - **Media:** album art, title, artist, current lyric line, clickable accent-colored seek bar with timestamps, and Prev / Play-Pause / Next controls (or a large clock, date, mute toggle, and volume slider when idle).
+  - **Clipboard:** automatic clipboard text history (`AddClipboardFormatListener`, up to 6 entries, top 4 displayed). Click any entry to copy it back (`Copied!` feedback) or click the `×` button on the right to delete individual entries.
+- **Mouse-wheel volume HUD** — Scroll over the notch to adjust system volume via Windows Core Audio with a fading inline HUD toast.
+- **Fullscreen games & videos** — Hides automatically in fullscreen by default, or uncheck **Hide in fullscreen games/videos** to keep it visible as a click-through overlay over borderless fullscreen games.
+- **Multi-monitor & tray integration** — Choose which display hosts the notch, toggle **Start with Windows**, and run quietly in the background with no taskbar icon (single-instance).
+- **Crisp HiDPI rendering** — Gamma-corrected stem-darkened Segoe UI text (with lazy-loaded `seguisym.ttf` fallback), partial-row `UpdateLayeredWindow` blitting, and adaptive timer intervals.
+
+---
+
+## Controls & Interactions
+
+| Action | Behavior |
+| :--- | :--- |
+| **Hover top-center edge** | Expands the notch smoothly down |
+| **Move mouse away** | Glides smoothly back to compact/tucked state |
+| **Click `Media` / `Clipboard` tab** | Switches between the media/clock view and clipboard history |
+| **Click seek bar / playback buttons** | Seeks, skips tracks, or toggles play/pause |
+| **Click clipboard row / `×`** | Re-copies text to clipboard or deletes that item |
+| **Scroll mouse wheel on notch** | Adjusts Windows master volume with inline HUD |
+| **Right-click notch or tray icon** | Opens settings menu (tuck, lyrics, fullscreen, theme, glow, monitor, autostart, quit) |
+
+---
+
+## Themes & Glow Edge Presets
+
+| Themes | Glow Edge Presets |
+| :--- | :--- |
+| **Obsidian** — pure black → deep charcoal | **Aurora** — magenta / violet / cyan *(default)* |
+| **Frosted Glass** — translucent smoky slate | **Album Accent** — matches current cover art |
+| **Neon Rain** — cyber-indigo → electric teal | **Cyan Blue** |
+| **Pink Sunset** — twilight plum → sunset rose | **Sunset Pink** |
+| **Deep Space** — brushed midnight steel | **Emerald** |
+| | **Gold** |
+| | **Ice White** |
+| | **Off** — subtle theme rim only |
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **Windows 10 or 11** (x64)
+- **Visual Studio Build Tools** with the *Desktop development with C++* workload
+- **Rust** (`rustup` with the `x86_64-pc-windows-msvc` toolchain)
+
+### Build
+```cmd
+build.bat
+```
+Or from a Developer Command Prompt:
+```cmd
+cargo build --release
+```
+
+The optimized binary is written to `target\release\notchbar.exe` (~1.8 MB). Double-click it to run — right-click the notch or system tray icon and enable **Start with Windows** to launch automatically at sign-in.
+
+> **Spotify tip:** Enabling **Show desktop overlay when using media keys** in Spotify's *Display* settings lets Windows pass native cover art and seek-bar timestamps directly to NotchBar.
+
+---
+
+## Project Structure
+
+```text
+notchbar/
+├── build.bat            # Release build helper (loads MSVC env + runs cargo)
+├── Cargo.toml           # Dependencies & release profile (LTO, strip, panic=abort)
+└── src/
+    ├── main.rs          # Win32 layered window, tray menu, spring physics, fullscreen/tuck detection
+    ├── render.rs        # tiny-skia renderer, themes, animated glow edge, tabs & gamma text
+    ├── media.rs         # Multi-session SMTC reader + sticky Spotify WM_APPCOMMAND fallback
+    ├── artwork.rs       # Lanczos3 mipmap generator + Deezer / iTunes cover art lookup
+    ├── lyrics.rs        # lrclib.net client (synced LRC + plain-lyrics fallback)
+    ├── audio.rs         # Windows Core Audio master volume & mute control
+    └── clipboard.rs     # Win32 clipboard text listener/read/write helper
+```
